@@ -12,6 +12,7 @@ services:
       - mongo
     volumes:
       - ./backend/app:/app/app
+      - insightface_cache:/root/.insightface
     networks:
       - app_network
 
@@ -32,6 +33,7 @@ services:
 
 volumes:
   mongo_data:
+  insightface_cache:
 networks:
   app_network:
     driver: bridge

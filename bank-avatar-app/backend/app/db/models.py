@@ -3,8 +3,10 @@ from datetime import datetime
 from typing import Optional
 
 class UserModel(BaseModel):
-    olb_id: str = Field(..., regex=r"^\d{8}$")
+    olb_id: str 
     name: str
+    phone: Optional[str] = None
+
     face_vector: Optional[bytes] = None
     created_at: datetime = datetime.utcnow()
 

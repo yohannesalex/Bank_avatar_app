@@ -17,8 +17,7 @@ async def create_user(user: UserCreate):
         raise HTTPException(status_code=400, detail="Balance must be a positive number")
     if not user.phone_number:
         raise HTTPException(status_code=400, detail="Phone number cannot be empty")
-    if not user.phone_number.isdigit():
-        raise HTTPException(status_code=400, detail="Phone number must be numeric")
+    
     if existing:
         raise HTTPException(status_code=400, detail="User already exists")
     created = await crud_create_user(user)

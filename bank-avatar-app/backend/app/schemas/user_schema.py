@@ -1,4 +1,5 @@
 from pydantic import BaseModel
+from typing import Optional
 
 class UserCreate(BaseModel):
     name: str
@@ -11,3 +12,4 @@ class UserResponse(BaseModel):
     olb_id: str
     balance: float
     phone_number: str
+    face_vector: Optional[bytes] = None

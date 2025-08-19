@@ -5,8 +5,11 @@ from app.db.crud.users import get_user_by_olb_id
 from app.db.mongo import db
 from twilio.rest import Client
 from fastapi import HTTPException
+import logging
 
+logger = logging.getLogger(__name__)
 twilio_client = Client(settings.TWILIO_SID, settings.TWILIO_TOKEN)
+
 
 async def generate_and_save_otp(olb_id: str):
     code = f"{random.randint(0, 999999):06d}"
@@ -29,9 +32,9 @@ async def generate_and_save_otp(olb_id: str):
         if not phone_number:
             print(f"[ERROR] No phone number found for OLB ID: {olb_id}")
             raise HTTPException(status_code=400, detail="Phone number not found")
-
+        logger.info(f"Sending OTP {code} to {phone_number} for OLB ID {olb_id}")
         message = twilio_client.messages.create(
-            body=f"Your Bank Avatar OTP code is: {code}",
+            body=f"Your Brain's bank OTP code is: {code}",
             from_=settings.TWILIO_FROM,
             to=phone_number
         )
