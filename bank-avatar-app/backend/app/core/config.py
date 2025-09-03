@@ -20,5 +20,9 @@ class Settings(BaseSettings):
 
     ENCRYPTION_KEY: str = os.getenv("ENCRYPTION_KEY", "")
 
+    AKOOL_BASE_URL: str = os.getenv("AKOOL_BASE_URL", "https://openapi.akool.com/api/open/v4")
+    AKOOL_TOKEN: str = os.getenv("AKOOL_TOKEN", "")
+    AKOOL_CLIENT_ID: str = os.getenv("AKOOL_CLIENT_ID", "")
+    AKOOL_SECRET: str = os.getenv("AKOOL_SECRET", "")
 
 settings = Settings()

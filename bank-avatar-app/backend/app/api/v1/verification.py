@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime, timedelta
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form
+from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Query
 from fastapi import Body
 from typing import Optional
 from app.db.mongo import db
@@ -13,15 +13,17 @@ from app.schemas.verification_schema import (
 from app.db.crud.balance import get_user_balance_by_olb_id
 import logging
 from app.services.otp_service import generate_and_save_otp, verify_otp as service_verify_otp
-
+from app.services.gemini_service import gemini_reply
+from app.services.akool_service import akool_client
 logger = logging.getLogger("bank-avatar")
-
+from app.core.config import settings
 router = APIRouter()
-
+import httpx
 # Helper constants
 OTP_EXPIRY_MINUTES = 5
 OTP_MAX_ATTEMPTS = 3
-
+AKOOL_TOKEN=settings.AKOOL_TOKEN
+AKOOL_BASE_URL=settings.AKOOL_BASE_URL
 # Steps
 # first_visit flow: name -> olb_id -> otp -> face_enrollment -> complete
 # returning_visit flow: face_verification -> olb_confirmation -> complete
@@ -78,12 +80,18 @@ async def submit_olb_id(payload: OlbIdRequest):
     if not session:
         raise HTTPException(status_code=400, detail='Invalid session')
 
+    # If we are in olb_confirmation (returning visit after face match) just confirm and complete
+    if session.get('current_step') == 'olb_confirmation':
+        if payload.olb_id != session.get('user_olb_id'):
+            raise HTTPException(status_code=400, detail='OLB ID mismatch')
+        await db.verification_sessions.update_one({'session_id': payload.session_id}, {'$set': {'current_step': 'complete', 'is_complete': True, 'updated_at': _now()}})
+        logger.info(f"VERIFICATION_OLB_CONFIRM session_id={payload.session_id} success -> complete")
+        return {'success': True, 'next_step': 'complete'}
+
     user = await db.users.find_one({'olb_id': payload.olb_id})
     if not user:
-        # Do not create users here; assume pre-existing population
         raise HTTPException(status_code=404, detail='User not found')
 
-    # Re-evaluate session_type dynamically based on user face enrollment
     has_face = bool(user.get('face_vector'))
     session_type = 'returning_visit' if has_face else 'first_visit'
 
@@ -184,10 +192,10 @@ async def match_face_endpoint(session_id: str = Form(...), file: UploadFile = Fi
         await db.verification_sessions.update_one({'session_id': session_id}, {'$set': {'current_step': 'failed', 'is_complete': True, 'face_confidence': score, 'updated_at': _now()}})
         raise HTTPException(status_code=401, detail='Face match failed')
 
-    # Directly complete session after successful face match (skip olb_confirmation)
-    await db.verification_sessions.update_one({'session_id': session_id}, {'$set': {'current_step': 'complete', 'is_complete': True, 'face_confidence': score, 'updated_at': _now()}})
-    logger.info(f"FACE_MATCH success session_id={session_id} confidence={score:.4f} next_step=complete")
-    return FaceMatchEnrollResponse(success=True, confidence=score, next_step='complete', message='Face match success')
+    # After successful match require OLB confirmation per spec
+    await db.verification_sessions.update_one({'session_id': session_id}, {'$set': {'current_step': 'olb_confirmation', 'face_confidence': score, 'updated_at': _now()}})
+    logger.info(f"FACE_MATCH success session_id={session_id} confidence={score:.4f} next_step=olb_confirmation")
+    return FaceMatchEnrollResponse(success=True, confidence=score, next_step='olb_confirmation', message='Face match success')
 
 @router.get('/balance/{session_id}', response_model=BalanceViaSessionResponse)
 async def balance_via_session(session_id: str):
@@ -220,3 +228,116 @@ async def get_session(session_id: str):
     sanitized = {k: v for k, v in session.items() if k not in {'_id', 'otp_code'}}
     logger.info(f"SESSION_INSPECT session_id={session_id} step={sanitized.get('current_step')} type={sanitized.get('session_type')}")
     return sanitized
+
+@router.post('/akool/session')
+async def akool_create(
+    avatar_id: str = Query('dvp4j3L7xX8eY2Z6mQ9n'),  # default avatar_id for testing; replace as needed
+    resolution: str = Query('1080P'),  # kept for potential future use; not sent to Akool now
+    knowledge_id: str | None = Query(None),
+    voice_id: str = Query('cgSgspJ2msm6clMCkdW9')
+):
+    """
+    Create an Akool session. Returns Agora credentials for frontend.
+    """
+    logger.info(f"AKOOL_SESSION_CREATE request received avatar_id={avatar_id} knowledge_id={knowledge_id} voice_id={voice_id}")
+    try:
+        logger.debug("Calling akool_client.create_session...")
+        data = await akool_client.create_session(
+            avatar_id=avatar_id,
+            knowledge_id=knowledge_id,
+            voice_id=voice_id,
+        )
+        logger.info(f"AKOOL_SESSION_CREATE raw response from service: {data}")
+
+        code = data.get("code")
+        if code != 1000:
+            logger.error(f"AKOOL_SESSION_CREATE failed with code={code} msg={data.get('msg') or data.get('message')}")
+            raise HTTPException(status_code=502, detail=f"Akool error: {data.get('msg') or data.get('message') or 'Unknown error'}")
+    except httpx.HTTPStatusError as e:
+        logger.exception(f"AKOOL_SESSION_CREATE httpx error body={e.response.text}")
+        raise HTTPException(status_code=502, detail=f"Akool API request failed: {e.response.text}")
+    except Exception as e:
+        logger.exception("AKOOL_SESSION_CREATE uncaught exception")
+        raise HTTPException(status_code=502, detail=f"Akool session create failed: {str(e)}")
+
+    root = data.get("data", {}) or {}
+    session_id = root.get("_id") or root.get("id") or root.get("session_id")
+    if not session_id:
+        logger.error(f"AKOOL_SESSION_CREATE no session_id in response: {root}")
+        raise HTTPException(status_code=502, detail="No session_id in Akool response")
+
+    credentials = root.get("credentials", {}) or {}
+    agora = {
+        "app_id": credentials.get("agora_app_id"),
+        "channel": credentials.get("agora_channel"),
+        "token": credentials.get("agora_token"),
+        "uid": credentials.get("agora_uid"),
+    }
+    logger.info(f"AKOOL_SESSION_CREATE extracted Agora credentials: {agora}")
+
+    response_payload = {
+        "success": True,
+        "session_id": session_id,
+        "agora": agora,
+        "raw": data,
+    }
+    logger.info(f"AKOOL_SESSION_CREATE sending response to frontend: {response_payload}")
+    return response_payload
+
+@router.post('/akool/session/{session_id}/open')
+async def akool_open_stream(session_id: str):
+    try:
+        data = await akool_client.open_stream(session_id)
+    except Exception:
+        logger.exception('AKOOL_OPEN_STREAM failed')
+        raise HTTPException(status_code=502, detail='Akool open stream failed')
+    return { 'success': True, 'raw': data }
+
+@router.get('/akool/session/{session_id}/detail')
+async def akool_session_detail(session_id: str):
+    try:
+        data = await akool_client.get_session_detail(session_id)
+    except Exception:
+        logger.exception('AKOOL_SESSION_DETAIL failed')
+        raise HTTPException(status_code=502, detail='Akool get detail failed')
+    root = data.get('data') or {}
+    stream_urls = root.get('stream_urls') or {}
+    return { 'success': True, 'stream_urls': stream_urls, 'raw': data }
+
+@router.post('/akool/session/{session_id}/speak')
+async def akool_speak(session_id: str, payload: dict = Body(...)):
+    text = (payload or {}).get('text') or (payload or {}).get('message') or (payload or {}).get('input_text')
+    voice = (payload or {}).get('voice') or (payload or {}).get('voice_id') or (payload or {}).get('voice_type')
+    if not text:
+        raise HTTPException(status_code=400, detail='text is required')
+    try:
+        data = await akool_client.send_message(session_id, text, voice)
+        # Surface Akool business code errors
+        code = data.get('code', 1000)
+        if code != 1000:
+            msg = data.get('msg') or data.get('message') or 'Unknown Akool error'
+            raise HTTPException(status_code=502, detail=f"Akool speak error: {msg}")
+        return { 'success': True, 'raw': data }
+    except HTTPException:
+        raise
+    except httpx.HTTPStatusError as e:
+        logger.exception('AKOOL_SPEAK httpx error')
+        raise HTTPException(status_code=502, detail=e.response.text)
+    except Exception:
+        logger.exception('AKOOL_SPEAK failed')
+        raise HTTPException(status_code=502, detail='Akool speak failed')
+
+
+@router.post('/akool/session/{session_id}/close')
+async def akool_close(session_id: str):
+    try:
+        data = await akool_client.close_session(session_id)
+        code = data.get('code')
+        if code != 1000:
+            raise HTTPException(status_code=502, detail=f"Akool close failed: {data.get('msg') or data.get('message') or 'Unknown error'}")
+        return { 'success': True, 'raw': data }
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception('AKOOL_CLOSE failed')
+        raise HTTPException(status_code=502, detail='Akool close failed')
